@@ -2003,13 +2003,19 @@ def main() -> int:
                     # 在告警上无法区分。#158 实证：剩余 5 天 → 5 天，服务端确实没
                     # 续上（次日 #159 才真续 4→6，至 12-01）。
                     #
+                    # 2026-11-28 修正措辞：文案用「未确认生效」而不是「未生效」。
+                    # 依据 #161→#162：11-27 剩 5 天，11-28 剩 6 天 —— 隔一天天数
+                    # 反涨 1，说明到期日被往后推了，有续期在 #161 之后才落地（延迟
+                    # 生效 / 人工介入 / 站方动作，成因未定）。所以"这一轮天数没变"
+                    # 只证明「此刻未确认」，不能断言「没续」。判据与退出码不变。
+                    #
                     # 退出码语义（大D 2026-11-26 终裁）：rc = 「这一轮要不要人来看一眼」，
                     # 不是「这一轮有没有失败」。分三档，连续空跑计数走独立文件，
                     # 不与 fail_streak 混——熔断语义留给真失败（ok is False）。
                     submitted_noops += 1
                     noop_streak = round_noop_streak   # 循环外已算好，这里只读不写
                     days_txt = f"{days} 天" if days else "未知（未解析到天数）"
-                    print(f"⚠️ 续期未生效：验证码已过、Confirm 已点，"
+                    print(f"⚠️ 本轮未确认生效：验证码已过、Confirm 已点，"
                           f"但天数未变（剩 {days_txt}，连续第 {noop_streak} 轮）")
 
                     if not days:
@@ -2019,28 +2025,28 @@ def main() -> int:
                         submitted_rc1 += 1
                         print("   🚨 天数未知，升级为红灯（rc=1）")
                         send_telegram_message(
-                            f"🚨 续期未生效 · 天数未知\n实例: {url}\n"
+                            f"🚨 本轮未确认生效 · 天数未知\n实例: {url}\n"
                             f"验证码已过、Confirm 已点，但页面读不到剩余天数\n"
-                            f"请人工登录确认；已连续 {noop_streak} 轮未生效")
+                            f"请人工登录确认；已连续 {noop_streak} 轮未确认生效")
                     elif days <= 2:
                         submitted_rc1 += 1
                         print(f"   🚨 剩余仅 {days} 天，升级为红灯（rc=1）")
                         send_telegram_message(
-                            f"🚨 续期未生效 · 逼近到期\n实例: {url}\n"
+                            f"🚨 本轮未确认生效 · 逼近到期\n实例: {url}\n"
                             f"剩余仅 {days} 天（验证码已过、Confirm 已点，天数未变）\n"
                             f"请立即人工登录续期，勿等下一轮")
                     elif noop_streak >= 2:
                         submitted_rc1 += 1
                         print(f"   🚨 连续第 {noop_streak} 轮空跑，升级为红灯（rc=1）")
                         send_telegram_message(
-                            f"🚨 续期连续未生效\n实例: {url}\n"
+                            f"🚨 续期连续多轮未确认生效\n实例: {url}\n"
                             f"已连续 {noop_streak} 轮：验证码全过、Confirm 已点，天数始终未变\n"
                             f"剩余 {days} 天，请人工登录处理")
                     else:
                         # 正常档 → rc=0。首轮空跑、天数充足，明天这轮会重试。
                         print(f"   ⚠️ 首轮空跑，保持绿灯（rc=0），明日重试")
                         send_telegram_message(
-                            f"⚠️ 续期未生效（非成功）\n实例: {url}\n"
+                            f"⚠️ 本轮未确认生效（非成功）\n实例: {url}\n"
                             f"剩余 {days} 天，验证码已过、Confirm 已点但天数未变\n"
                             f"连续第 1 轮；下一轮仍不生效或天数 ≤2 天将升级为红灯")
                 else:
@@ -2086,7 +2092,7 @@ def main() -> int:
         # 危险档空跑（天数未知 / ≤2 天 / 连续≥2 轮）：rc=1 让人来看，
         # 但故意不推 fail_streak —— 熔断是「静默停手」，快到期时静默等于
         # 放任它默默过期。红灯负责被看见，熔断只管真失败。
-        print(f"\n🚨 本轮 {submitted_rc1} 台续期未生效且属危险档 → rc=1"
+        print(f"\n🚨 本轮 {submitted_rc1} 台续期未确认生效且属危险档 → rc=1"
               f"（连续空跑 {round_noop_streak} 轮，不计入熔断）")
         return 1
     if submitted_noops:
