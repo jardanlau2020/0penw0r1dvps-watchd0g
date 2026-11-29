@@ -99,6 +99,9 @@ CLERK_EXCHANGE_WAIT = int(os.environ.get("CLERK_EXCHANGE_WAIT", "90") or 90)
 # 单轮内部仍给足上游的 12 次重试——熔断看的是「跨 run」，不是限制单轮。
 MAX_FAIL_STREAK = int(os.environ.get("MAX_FAIL_STREAK", "2") or 2)
 FAIL_STREAK_FILE = os.environ.get("FAIL_STREAK_FILE", "ow_fail_streak.txt")
+# 2026-11-26：连续空跑（验证码过、Confirm 点、天数未变）独立计数文件。
+# 不与 FAIL_STREAK_FILE 混——熔断语义留给真失败，空跑只升红灯不烧熔断。
+NOOP_STREAK_FILE = os.environ.get("NOOP_STREAK_FILE", "ow_noop_streak.txt")
 
 # 面板会话 cookie 名（GET /logout 的 Set-Cookie 实证）
 PANEL_SESSION_COOKIE = "sessioncookie"
@@ -531,6 +534,23 @@ def write_fail_streak(n: int) -> None:
             fh.write(str(max(0, int(n))))
     except Exception as e:
         print(f"   ⚠️ 写熔断计数失败: {e}")
+
+
+def read_noop_streak() -> int:
+    """连续「已提交但天数未变」的轮数（跨 run 持久化，走 actions/cache）。"""
+    try:
+        with open(NOOP_STREAK_FILE, "r", encoding="utf-8") as fh:
+            return int((fh.read() or "0").strip() or 0)
+    except Exception:
+        return 0
+
+
+def write_noop_streak(n: int) -> None:
+    try:
+        with open(NOOP_STREAK_FILE, "w", encoding="utf-8") as fh:
+            fh.write(str(max(0, int(n))))
+    except Exception as e:
+        print(f"   ⚠️ 写连续空跑计数失败: {e}")
 
 
 def _diag_page(page, tag: str = "") -> None:
@@ -1874,6 +1894,12 @@ def main() -> int:
         _install_ws_hook(page)
 
         failures = 0
+        # 2026-11-26 告警盲区（#158 实证）：token 过、Confirm 点了、天数未变，
+        # 脚本按「已提交」处理 —— 不计失败，还让结尾把 fail_streak 清零，导致
+        # 这类空跑轮永远绿灯，熔断永远攒不满 2 轮。单独计数，供结尾判断用。
+        submitted_noops = 0
+        # 危险档空跑计数（天数未知 / ≤2 天 / 连续≥2 轮）：只决定 rc，不进 fail_streak
+        submitted_rc1 = 0
         try:
             if not login(page):
                 send_telegram_message("❌ 登录流程失败")
@@ -1884,6 +1910,12 @@ def main() -> int:
             if not vps_list:
                 send_telegram_message("❌ 未找到 VPS")
                 return 1
+
+            # 2026-11-26（大麻成复核指出）：轮次计数必须在一轮开始前算一次。
+            # 原先写在实例循环里 → 两台实例各读写一次，第一轮真空跑就被算成
+            # 「连续第 2 轮」直接误红；且一台跳过会抹掉另一台刚写进去的值，
+            # 最终结果取决于实例顺序。循环内只读此变量，循环后只写一次。
+            round_noop_streak = read_noop_streak() + 1
 
             for idx, url in enumerate(vps_list, 1):
                 print(f"\n{'=' * 50}")
@@ -1967,11 +1999,56 @@ def main() -> int:
                         f"ℹ️ 24 小时冷却未过，本轮跳过（正常）\n实例: {url}\n"
                         f"剩余 {days} 天，明天这一轮会再试")
                 elif ok == "submitted":
-                    print(f"⚠️ 续期请求已提交，等待服务端处理")
-                    send_telegram_message(
-                        f"⚠️ 续期请求已提交\n实例: {url}\n"
-                        f"服务端未立即更新天数，可能需要延迟生效")
-                    # submitted 不视为失败
+                    # ★ 2026-11-26：这条路径原先只发「已提交」就 exit 0，与真成功
+                    # 在告警上无法区分。#158 实证：剩余 5 天 → 5 天，服务端确实没
+                    # 续上（次日 #159 才真续 4→6，至 12-01）。
+                    #
+                    # 2026-11-28 修正措辞：文案用「未确认生效」而不是「未生效」。
+                    # 依据 #161→#162：11-27 剩 5 天，11-28 剩 6 天 —— 隔一天天数
+                    # 反涨 1，说明到期日被往后推了，有续期在 #161 之后才落地（延迟
+                    # 生效 / 人工介入 / 站方动作，成因未定）。所以"这一轮天数没变"
+                    # 只证明「此刻未确认」，不能断言「没续」。判据与退出码不变。
+                    #
+                    # 退出码语义（大D 2026-11-26 终裁）：rc = 「这一轮要不要人来看一眼」，
+                    # 不是「这一轮有没有失败」。分三档，连续空跑计数走独立文件，
+                    # 不与 fail_streak 混——熔断语义留给真失败（ok is False）。
+                    submitted_noops += 1
+                    noop_streak = round_noop_streak   # 循环外已算好，这里只读不写
+                    days_txt = f"{days} 天" if days else "未知（未解析到天数）"
+                    print(f"⚠️ 本轮未确认生效：验证码已过、Confirm 已点，"
+                          f"但天数未变（剩 {days_txt}，连续第 {noop_streak} 轮）")
+
+                    if not days:
+                        # 危险档：页面正则没匹配到天数（1945-1947 置 days=0）。
+                        # 脚本连剩几天都不知道，却比"剩 5 天"更不容易惊动人——
+                        # 与 orihost 0/0 绿、1cehost SKIPPED 绿同一类病。
+                        submitted_rc1 += 1
+                        print("   🚨 天数未知，升级为红灯（rc=1）")
+                        send_telegram_message(
+                            f"🚨 本轮未确认生效 · 天数未知\n实例: {url}\n"
+                            f"验证码已过、Confirm 已点，但页面读不到剩余天数\n"
+                            f"请人工登录确认；已连续 {noop_streak} 轮未确认生效")
+                    elif days <= 2:
+                        submitted_rc1 += 1
+                        print(f"   🚨 剩余仅 {days} 天，升级为红灯（rc=1）")
+                        send_telegram_message(
+                            f"🚨 本轮未确认生效 · 逼近到期\n实例: {url}\n"
+                            f"剩余仅 {days} 天（验证码已过、Confirm 已点，天数未变）\n"
+                            f"请立即人工登录续期，勿等下一轮")
+                    elif noop_streak >= 2:
+                        submitted_rc1 += 1
+                        print(f"   🚨 连续第 {noop_streak} 轮空跑，升级为红灯（rc=1）")
+                        send_telegram_message(
+                            f"🚨 续期连续多轮未确认生效\n实例: {url}\n"
+                            f"已连续 {noop_streak} 轮：验证码全过、Confirm 已点，天数始终未变\n"
+                            f"剩余 {days} 天，请人工登录处理")
+                    else:
+                        # 正常档 → rc=0。首轮空跑、天数充足，明天这轮会重试。
+                        print(f"   ⚠️ 首轮空跑，保持绿灯（rc=0），明日重试")
+                        send_telegram_message(
+                            f"⚠️ 本轮未确认生效（非成功）\n实例: {url}\n"
+                            f"剩余 {days} 天，验证码已过、Confirm 已点但天数未变\n"
+                            f"连续第 1 轮；下一轮仍不生效或天数 ≤2 天将升级为红灯")
                 else:
                     print("❌ 续期失败")
                     failures += 1
@@ -1998,6 +2075,10 @@ def main() -> int:
             browser.close()
             print("\n🏁 执行完毕")
 
+    # 2026-11-26：连续空跑计数一轮只写一次（循环外）。
+    # 本轮只要有一台空跑 → 计数累计到 round_noop_streak；全部健康 → 归零。
+    write_noop_streak(round_noop_streak if submitted_noops else 0)
+
     if failures:
         streak = read_fail_streak() + 1
         write_fail_streak(streak)
@@ -2007,6 +2088,20 @@ def main() -> int:
                 f"🛑 连续 {streak} 轮续期失败，已熔断停手\n"
                 f"请人工登录面板处理，处理完把 {FAIL_STREAK_FILE} 归零（或删掉缓存）")
         return 1
+    if submitted_rc1:
+        # 危险档空跑（天数未知 / ≤2 天 / 连续≥2 轮）：rc=1 让人来看，
+        # 但故意不推 fail_streak —— 熔断是「静默停手」，快到期时静默等于
+        # 放任它默默过期。红灯负责被看见，熔断只管真失败。
+        print(f"\n🚨 本轮 {submitted_rc1} 台续期未确认生效且属危险档 → rc=1"
+              f"（连续空跑 {round_noop_streak} 轮，不计入熔断）")
+        return 1
+    if submitted_noops:
+        # 纯空跑（首轮、天数充足）→ rc=0，保留既有熔断计数不清零，
+        # 否则「失败 → 空跑 → 失败」永远攒不满 2 轮，熔断等于装饰。
+        print(f"\n⚠️ 本轮 {submitted_noops} 台「已提交但天数未变」"
+              f"（连续第 {round_noop_streak} 轮、天数充足）→ rc=0，"
+              f"保留熔断计数不清零（当前 {read_fail_streak()} 轮）")
+        return 0
     if read_fail_streak():
         write_fail_streak(0)
     print("\n✅ 全部 VPS 处理完成")

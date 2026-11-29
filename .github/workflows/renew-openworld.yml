@@ -177,7 +177,9 @@ jobs:
       - name: ♻️ 恢复熔断计数
         uses: actions/cache/restore@v4
         with:
-          path: ow_fail_streak.txt
+          path: |
+            ow_fail_streak.txt
+            ow_noop_streak.txt
           key: owfail-${{ github.run_id }}
           restore-keys: |
             owfail-
@@ -203,7 +205,9 @@ jobs:
         if: always()
         uses: actions/cache/save@v4
         with:
-          path: ow_fail_streak.txt
+          path: |
+            ow_fail_streak.txt
+            ow_noop_streak.txt
           key: owfail-${{ github.run_id }}
 
       - name: 🧪 上传 DOM 侦察结果
