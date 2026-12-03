@@ -121,38 +121,54 @@ jobs:
           fi
 
           DIRECT_IP="$(curl -s --max-time 8 https://api.ipify.org || echo '')"
-          PROXY_IP="$(curl -s --max-time 20 -x http://127.0.0.1:7890 https://api.ipify.org || echo '')"
           echo "📡 直连出口 IP: ${DIRECT_IP:-未知}"
-          echo "📡 家宽出口 IP: ${PROXY_IP:-未知}"
-          if [ -z "$PROXY_IP" ]; then echo "❌ 家宽出口不通，直接失败退出（不白跑）"; exit 1; fi
-          if [ "$PROXY_IP" = "$DIRECT_IP" ]; then echo "❌ 出口 IP 与直连相同，代理没生效，直接失败退出"; exit 1; fi
-
-          # 出口纯净度：PROXY_IP != DIRECT_IP 不够 —— 落到 Cloudflare WARP（104.28.x）
-          # 也会通过，但那不是住宅。这条订阅的 vless 那一跳出口全是 WARP
-          # （hosting=true proxy=true），真住宅在 openvpn 那一跳。
-          info=$(curl -s --max-time 20 -x http://127.0.0.1:7890 \
-            'http://ip-api.com/json/?fields=status,query,country,isp,org,as,hosting,proxy' || echo '{}')
-          echo "出口详情: $info"
-          hosting=$(echo "$info" | jq -r '.hosting | tostring')
-          if [ "$hosting" != "false" ]; then
-            echo "❌ 出口不是住宅（hosting=$hosting），尝试切到 🏠 家宽自动"
-            # mihomo external-controller 默认在 9090；没开时下面会静默失败，走最终 exit 1
-            SEL=$(python3 -c "import urllib.parse;print(urllib.parse.quote('🚀 节点选择'))")
-            curl -s -X PUT "http://127.0.0.1:9090/proxies/$SEL" \
-              -H "Content-Type: application/json" \
-              --data-binary '{"name":"🏠 家宽自动"}' || true
-            sleep 3
-            info=$(curl -s --max-time 20 -x http://127.0.0.1:7890 \
-              'http://ip-api.com/json/?fields=status,query,country,isp,org,as,hosting,proxy' || echo '{}')
-            echo "切组后出口详情: $info"
-            hosting=$(echo "$info" | jq -r '.hosting | tostring')
-            if [ "$hosting" != "false" ]; then
-              echo "❌ 切组后仍不是住宅（hosting=$hosting）"
-              exit 1
+          
+          CTL="http://127.0.0.1:9090"
+          SEL=$(python3 -c "import urllib.parse;print(urllib.parse.quote('🚀 节点选择'))")
+          HOMEG=$(python3 -c "import urllib.parse;print(urllib.parse.quote('🏠 家宽自动'))")
+          
+          probe_egress() {
+            P_IP="$(curl -s --max-time 12 -x http://127.0.0.1:7890 https://api.ipify.org || echo '')"
+            P_INFO='{}'
+            P_HOSTING=''
+            P_PROXY=''
+            if [ -n "$P_IP" ]; then
+              P_INFO=$(curl -s --max-time 15 -x http://127.0.0.1:7890 \
+                'http://ip-api.com/json/?fields=status,query,country,isp,org,as,hosting,proxy' || echo '{}')
+              P_HOSTING=$(echo "$P_INFO" | jq -r '.hosting | tostring')
+              P_PROXY=$(echo "$P_INFO" | jq -r '.proxy | tostring')
             fi
-          fi
-
-          echo "✅ 家宽出口就绪：$PROXY_IP"
+          }
+          
+          # 🚀 节点选择 默认可能落在 vless 那一跳（出口是 WARP），先钉到 🏠 家宽自动
+          curl -s -X PUT "$CTL/proxies/$SEL" -H "Content-Type: application/json" \
+            --data-binary '{"name":"🏠 家宽自动"}' || true
+          
+          # OpenVPN 握手要几十秒；逐个候候选节点等，别用单次 curl 判死
+          PROXY_IP=""; info='{}'; hosting=''; proxy=''
+          for cand in "🏠 KR-家宽-13" "🏠 KR-家宽-04" "🏠 KR-家宽-06" "🏠 JP-家宽-25" "🏠 KR-家宽-14" "🏠 JP-家宽-21"; do
+            echo "🔁 候选节点: $cand"
+            curl -s -X PUT "$CTL/proxies/$HOMEG" -H "Content-Type: application/json" \
+              --data-binary "{\"name\":\"$cand\"}" || true
+            for t in 1 2 3 4 5; do
+              sleep 10
+              probe_egress
+              if [ -n "$P_IP" ]; then
+                echo "   [$cand #$t] ip=$P_IP hosting=$P_HOSTING proxy=$P_PROXY"
+                PROXY_IP="$P_IP"; info="$P_INFO"; hosting="$P_HOSTING"; proxy="$P_PROXY"
+                if [ "$P_HOSTING" = "false" ] && [ "$P_PROXY" = "false" ]; then break; fi
+              fi
+            done
+            if [ "$hosting" = "false" ] && [ "$proxy" = "false" ]; then break; fi
+          done
+          
+          echo "📡 家宽出口 IP: ${PROXY_IP:-未知}"
+          echo "出口详情: $info"
+          if [ -z "$PROXY_IP" ]; then echo "❌ 家宽出口不通（已轮候 6 个住宅节点、每个等 50s）"; exit 1; fi
+          if [ "$PROXY_IP" = "$DIRECT_IP" ]; then echo "❌ 出口 IP 与直连相同，代理没生效，直接失败退出"; exit 1; fi
+          if [ "$hosting" != "false" ]; then echo "❌ 出口不是住宅（hosting=$hosting），失败退出"; exit 1; fi
+          if [ "$proxy" != "false" ]; then echo "⚠️ 出口被标记 proxy=$proxy —— openworld 会拒绝续期，本轮继续跑以取证据"; fi
+          echo "✅ 家宽出口就绪：$PROXY_IP (proxy=$proxy)"
           # 只让业务请求走代理；GitHub / Telegram 走直连。
           # 冷王审 #6 时指出：GITHUB_ENV 的 HTTP(S)_PROXY 是全局生效的，
           # 会把 upload-artifact（node action）和 Telegram 推送也拽进代理，
