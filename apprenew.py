@@ -633,19 +633,30 @@ def login_with_discord_token(page, dc_token: str) -> bool:
     print("🔑 Discord OAuth 登录")
     print("=" * 50)
 
-    try:
-        page.goto(SITE_BASE, wait_until="domcontentloaded", timeout=30000)
-        wait_for_cloudflare(page)
-        page.wait_for_timeout(2000)
-    except Exception as e:
-        print(f"   ⚠️ 首页: {e}")
+    # 2026-12-03（run 46987089151 / 46701274376 实锤）：这里原来没有重试。
+    # 网络抖一下（ERR_CONNECTION_CLOSED / chrome-error://chromewebdata/）或 Clerk
+    # 入口点下去 JS 还没渲染完，就直接 return False，然后拿已经过期的
+    # OPENWORLD_COOKIES 兜底，整轮必挂。下面三处都加重试：
+    #   1) goto 首页 / 登录页 各最多 3 次；2) 「Clerk 入口 + Clerk 内 Discord」整段
+    #   最多 3 轮（每轮重新加载 /login）；3) 仍没跳转再等 15 秒兜底。
+    def _goto(url, tag):
+        for i in range(1, 4):
+            try:
+                page.goto(url, wait_until="domcontentloaded", timeout=30000)
+                try:
+                    wait_for_cloudflare(page)
+                except Exception:
+                    pass
+                page.wait_for_timeout(2000)
+                return True
+            except Exception as e:
+                print(f"   ⚠️ {tag} 第{i}次失败: {e}")
+                page.wait_for_timeout(3000 * i)
+        return False
 
-    try:
-        page.goto(f"{SITE_BASE}/login", wait_until="domcontentloaded", timeout=30000)
-        wait_for_cloudflare(page)
-        page.wait_for_timeout(3000)
-    except Exception as e:
-        print(f"   ⚠️ 登录页: {e}")
+    _goto(SITE_BASE, "首页")
+    _goto(f"{SITE_BASE}/login", "登录页")
+    page.wait_for_timeout(1000)
 
     def _click(sels, desc=""):
         for sel in sels:
@@ -659,7 +670,7 @@ def login_with_discord_token(page, dc_token: str) -> bool:
                 continue
         return False
 
-    if "discord.com" not in page.url:
+    def _entry_once():
         clicked = _click(["#clerk-signin", "button[id='clerk-signin']",
                           "button:has-text('Sign in with Clerk')",
                           "[data-clerk-component] button"], "Clerk 入口")
@@ -674,7 +685,6 @@ def login_with_discord_token(page, dc_token: str) -> bool:
             try:
                 page.wait_for_url(re.compile(r"discord\.com"), timeout=20000,
                                   wait_until="domcontentloaded")
-                print("   ✅ 已跳到 Discord")
             except Exception:
                 pass
         if "discord.com" not in page.url and not clicked:
@@ -683,6 +693,19 @@ def login_with_discord_token(page, dc_token: str) -> bool:
                     "button:has-text('Continue with Discord')",
                     "button:has-text('Discord')",
                     "a:has-text('Discord')"], "通用入口")
+            page.wait_for_timeout(5000)
+        return "discord.com" in page.url
+
+    if "discord.com" not in page.url:
+        for attempt in range(1, 4):
+            if attempt > 1:
+                print(f"   🔁 第 {attempt} 次进入 Discord 授权（重新加载 /login）")
+                _goto(f"{SITE_BASE}/login", "登录页重试")
+                page.wait_for_timeout(2000)
+            if _entry_once():
+                print("   ✅ 已跳到 Discord")
+                break
+            print(f"   ⚠️ 第 {attempt} 轮未跳转，当前URL: {page.url}")
 
     if "discord.com" not in page.url:
         for _ in range(15):
@@ -691,6 +714,8 @@ def login_with_discord_token(page, dc_token: str) -> bool:
                 break
         if "discord.com" not in page.url:
             print(f"   ❌ 无法跳转 Discord: {page.url}")
+            print("   → 这一条通常是网络出口抖动（代理）或 Clerk 前端未渲染；"
+                  "若连续 3 轮都这样，请更新 OPENWORLD_COOKIES")
             save_screenshot(page, "login_failed_no_discord")
             return False
 
