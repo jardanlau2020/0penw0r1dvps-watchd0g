@@ -4,14 +4,17 @@
 # 语义（已定死）：
 #   0 = clean    → 可以点 Confirm
 #   1 = dirty    → 跳过 Confirm，记 rejected_exit_dirty_precheck，rc=1
-#   2 = unknown  → 取不到 IP / 接口失败 → 同样跳过（fail-closed），reason 同上
+#   2 = unknown  → 取不到 IP / 接口失败 / 限流 → 同样跳过（fail-closed），reason 同上
 #
-# 为什么判据不是 ipinfo.io：2026-12-04 实测 https://ipinfo.io/<ip>/json 无 token
-# 时**不返回 proxy / hosting 字段**（只回 ip/hostname/city/region/country/loc/org/
-# postal/timezone + readme=missingauth）。按 ipinfo 写会永远拿到 null → 永远 dirty
-# → 一轮也续不了。ipapi.is 免费层同样没有 is_vpn/is_datacenter；proxycheck.io
-# 无 key 直接 "No valid IP Addresses supplied."。三家只有 ip-api.com 免费给
-# proxy + hosting + mobile，这也是 workflow 原本就用它的原因。
+# 为什么三段都用 ip-api：它是**唯一一次调用同时给 proxy + hosting** 的免费源。
+# 2026-12-04 三家各打一次的实测：
+#   · ipinfo.io/<ip>/json  200，但**不返回 proxy / hosting**（readme=missingauth）
+#     —— 按它写会永远拿到 null → 永远 dirty → 一轮也续不了；
+#   · ipapi.is             200，只有 geo + company + asn，没有 is_vpn/is_datacenter；
+#   · proxycheck.io        200 且**有** proxy（61.25.149.161→proxy:"yes" type:"Shadowsocks"，
+#                          121.159.190.20→proxy:"no" type:"Business"），但没有 hosting。
+# 所以：proxycheck 能给 proxy 但缺 hosting；两家对这两个 IP 的判定一致。
+# 选 ip-api 的理由是「一次给全两个字段」，不是「别人都不行」。
 #
 # 用法：在 mihomo 起来之后、`python apprenew.py` 之前调用；
 #       把 rc 落成 EXIT_PRECHECK=clean|dirty|unknown 交给 apprenew.py。
@@ -24,12 +27,11 @@
 # 「脏了硬退」，正好违反本门的设计目的（要跑完才保得住 OBS before / 截图 /
 # 台账）。`||` 列表里的失败不触发 -e，所以这样写既能拿到 rc，又不会炸步骤。
 
-CTL="${CTL:-http://127.0.0.1:9090}"
 PX="${PX:-http://127.0.0.1:7890}"
 API='http://ip-api.com/json/?fields=status,query,country,isp,org,as,hosting,proxy,mobile'
 
 precheck_exit() {
-  local ip info px hs asn
+  local ip info st px hs asn
   ip=$(curl -s --max-time 10 -x "$PX" https://api.ipify.org 2>/dev/null || true)
   if [ -z "$ip" ]; then
     echo "🔎 PRECHECK unknown: 取不到出口 IP（隧道断/代理没生效）"
@@ -40,8 +42,18 @@ precheck_exit() {
     echo "🔎 PRECHECK unknown: ip-api 无响应 ip=$ip"
     return 2
   fi
-  px=$(printf '%s' "$info" | jq -r '.proxy   // "null" | tostring' 2>/dev/null || echo null)
-  hs=$(printf '%s' "$info" | jq -r '.hosting // "null" | tostring' 2>/dev/null || echo null)
+  # 限流/失败时 ip-api 回 status=fail 且不带 proxy/hosting —— 那是「没问到」，
+  # 不是「脏」。当 unknown，别把健康节点误判成 dirty。
+  st=$(printf '%s' "$info" | jq -r '.status // "fail"' 2>/dev/null || echo fail)
+  if [ "$st" != "success" ]; then
+    echo "🔎 PRECHECK unknown: ip-api status=$st ip=$ip"
+    return 2
+  fi
+  # 判 true/false 一律用 `| tostring`，**不要用 jq 的默认值运算符（两个斜杠）**：
+  # 它把布尔 false 当假值替换掉，会把干净的 false 变成 null → 恒判 dirty。
+  # 字段缺失时 tostring 本来就给 null，fail-closed 依然成立。
+  px=$(printf '%s' "$info" | jq -r '.proxy   | tostring' 2>/dev/null || echo null)
+  hs=$(printf '%s' "$info" | jq -r '.hosting | tostring' 2>/dev/null || echo null)
   asn=$(printf '%s' "$info" | jq -r '.as // "?"' 2>/dev/null || echo '?')
   echo "🔎 PRECHECK ip=$ip proxy=$px hosting=$hs as=$asn"
   # 双 false 才算干净；null（字段缺失）按脏处理 —— fail-closed

@@ -53,6 +53,21 @@ jobs:
         run: |
           patchright install --with-deps chromium || playwright install --with-deps chromium
 
+      # ── 跨轮次熔断计数 ──────────────────────────────────────────────
+      # 连续 2 轮 cron 失败就停手（B7）。单轮内部仍给足上游 12 次重试。
+      # 熔断后静默 return 0（不报红），每 7 轮发一条 TG 提醒 + 写 STEP_SUMMARY。
+      - name: ♻️ 恢复熔断计数
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ow_fail_streak.txt
+            ow_noop_streak.txt
+            ow_clean_node.txt
+            ow_bad_nodes.txt
+          key: owfail-${{ github.run_id }}
+          restore-keys: |
+            owfail-
+
       # ── 家宽出口（mihomo）────────────────────────────────────────────
       # Discord 用户 token 从 GHA 机房 IP（Azure 20.99.x.x）发起会话，会被判异常
       # 并吊销；所以 Discord OAuth 与后续所有请求都走住宅出口。
@@ -151,9 +166,13 @@ jobs:
           #    钉不是死钉，所以必须「钉 + 验」，验不过就换。
           #  · 冷启动 now = 列表头（本机 1s 读到的就是 JP-家宽-01），
           #    与延迟、与干净度都无关 —— 不能靠 fallback 自己挑。
-          #  · 脏节点拿到 IP 之后再等 5x12s 没有意义；死节点 75s 也该早放弃。
+          #  · 脏节点拿到 IP 之后再等 5x12s 没有意义；死节点也只给到 3 探。
           #  · set -e 提醒：本步骤由 GitHub 的 bash -e -o pipefail 执行，凡是
           #    「预期可能失败」的取值一律带 || true，免得静默炸掉整个步骤。
+          #  · jq 提醒：判 false/true 一律用 `| tostring`，**不要用 jq 的默认值运算符** ——
+          #    那个运算符（两个斜杠）把布尔 false 当假值换掉，会把干净的 false 变成
+          #    null，整个预检就会恒判 dirty、一轮也续不了。
+          #    缺字段时 tostring 本来就给 null，fail-closed 不受影响。
           CTL="http://127.0.0.1:9090"
           q() { python3 -c "import sys,urllib.parse;print(urllib.parse.quote(sys.argv[1]))" "$1"; }
 
@@ -185,15 +204,28 @@ jobs:
             echo "❌ 家宽组内成员读不到（mihomo 没答 / 组名对不上）"
             exit 1
           fi
+
+          # warm start：缓存的是**文件** ow_clean_node.txt，不是环境变量 —— 必须读进来。
+          # （环境变量 OW_CLEAN_NODE 保留给手动跑，优先于文件。）
+          WARM="${OW_CLEAN_NODE:-}"
+          if [ -z "$WARM" ] && [ -s ow_clean_node.txt ]; then WARM="$(head -1 ow_clean_node.txt || true)"; fi
+
           CANDIDATES=()
-          [ -n "${OW_CLEAN_NODE:-}" ] && CANDIDATES+=("$OW_CLEAN_NODE")
+          [ -n "$WARM" ] && CANDIDATES+=("$WARM")
           for n in "${MEMBERS[@]}"; do
             skip=0
             for b in "${BAD[@]}"; do [ "$b" = "$n" ] && skip=1 && break; done
             for b in "${CANDIDATES[@]}"; do [ "$b" = "$n" ] && skip=1 && break; done
             [ "$skip" = 1 ] || CANDIDATES+=("$n")
           done
-          echo "🎯 候选数 ${#CANDIDATES[@]}（组内 ${#MEMBERS[@]}，黑名单 ${#BAD[@]}）"
+
+          # 自救：黑名单若把整组吃光，候选就是空的 → 清空黑名单重排，别让一轮永久红。
+          if [ "${#CANDIDATES[@]}" -eq 0 ]; then
+            echo "⚠️ 候选为空（黑名单吃光了全部 ${#MEMBERS[@]} 个成员）→ 清空黑名单重排"
+            : > ow_bad_nodes.txt
+            CANDIDATES=("${MEMBERS[@]}")
+          fi
+          echo "🎯 候选数 ${#CANDIDATES[@]}（组内 ${#MEMBERS[@]}，黑名单 ${#BAD[@]}，warm=${WARM:-none}）"
 
           PROXY_IP=""; info='{}'; hosting=''; proxy=''; N=0
           for cand in "${CANDIDATES[@]}"; do
@@ -204,15 +236,23 @@ jobs:
               echo "🔁 [$N] $cand  pin_http=$c（名字不在组里，跳过）"; continue
             fi
 
-            P_IP=""; P_INFO='{}'; P_HOSTING=''; P_PROXY=''
-            for t in 1 2; do
-              sleep 6
+            # 握手要几十秒（见本步开头「家宽自动」的说明），6s 就探会误杀慢节点 → 10s × 3 探。
+            # 拿到 IP 就 break，不再多等；拿不到才用满 3 探。
+            P_IP=""; P_INFO='{}'; P_HOSTING=''; P_PROXY=''; P_ST=''
+            for t in 1 2 3; do
+              sleep 10
               P_IP="$(curl -s --max-time 8 -x http://127.0.0.1:7890 https://api.ipify.org || echo '')"
               [ -n "$P_IP" ] || continue
               P_INFO=$(curl -s --max-time 12 -x http://127.0.0.1:7890 \
                 'http://ip-api.com/json/?fields=status,query,country,isp,org,as,hosting,proxy,mobile' || echo '{}')
-              P_HOSTING=$(printf '%s' "$P_INFO" | jq -r '.hosting // "null" | tostring')
-              P_PROXY=$(printf '%s' "$P_INFO" | jq -r '.proxy   // "null" | tostring')
+              # 限流时 ip-api 回 status=fail 且没有 proxy/hosting —— 那不是「脏」，是「没问到」。
+              P_ST=$(printf '%s' "$P_INFO" | jq -r '.status // "fail"' || echo fail)
+              if [ "$P_ST" != "success" ]; then
+                echo "   ⚠️ ip-api status=$P_ST（限流/失败），本次当未取到，继续下一探"
+                P_IP=""; continue
+              fi
+              P_HOSTING=$(printf '%s' "$P_INFO" | jq -r '.hosting | tostring' || echo null)
+              P_PROXY=$(printf '%s' "$P_INFO" | jq -r '.proxy   | tostring' || echo null)
               break
             done
 
@@ -238,7 +278,11 @@ jobs:
           echo "出口详情: $info"
           if [ -z "$PROXY_IP" ]; then echo "❌ 家宽出口全不通（${#CANDIDATES[@]} 个候选零 IP）"; exit 1; fi
           if [ "$PROXY_IP" = "$DIRECT_IP" ]; then echo "❌ 出口 IP 与直连相同，代理没生效"; exit 1; fi
-          if [ "$hosting" != "false" ]; then echo "❌ 出口不是住宅（hosting=$hosting）"; exit 1; fi
+          # 非住宅出口**不在这里硬退**：硬退就丢掉了 OBS before/after 与截图。
+          # 判据交给下面的 precheck，由 apprenew.py 在点 Confirm 之前拦下。
+          if [ "$hosting" != "false" ]; then
+            echo "🔎 出口不是住宅（hosting=$hosting）→ 不硬退，交预检判定"
+          fi
 
           # ── 出口预检：判据的唯一真源是 precheck_exit.sh ────────────────────
           # 脏/未知都**不硬退 workflow**：只把 EXIT_PRECHECK 交给 apprenew.py，
@@ -279,21 +323,6 @@ jobs:
           echo "NO_PROXY=$NO_PROXY_LIST"            >> "$GITHUB_ENV"
           echo "no_proxy=$NO_PROXY_LIST"            >> "$GITHUB_ENV"
           echo "NODE_PROXY_IP=$PROXY_IP"            >> "$GITHUB_ENV"
-      # ── 跨轮次熔断计数 ──────────────────────────────────────────────
-      # 连续 2 轮 cron 失败就停手（B7）。单轮内部仍给足上游 12 次重试。
-      # 熔断后静默 return 0（不报红），每 7 轮发一条 TG 提醒 + 写 STEP_SUMMARY。
-      - name: ♻️ 恢复熔断计数
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            ow_fail_streak.txt
-            ow_noop_streak.txt
-            ow_clean_node.txt
-            ow_bad_nodes.txt
-          key: owfail-${{ github.run_id }}
-          restore-keys: |
-            owfail-
-
       - name: 🔄 运行续期脚本
         env:
           DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
