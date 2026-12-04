@@ -1545,6 +1545,12 @@ def _handle_one_stage(page, meta, frames, tag="", align_idx=0):
 # 返回值不得参与任何判定 —— 不改 rc、不改 fail_streak、不改 noop_streak。
 # 目的：拿到真实 DOM 文本后，绝对到期日正则才不是猜的。
 RENEWAL_OBS_DIRS = ("refs", "screenshots")
+# 2026-12-04 实测形态（run 176 页面 INSTANCE INFO，从截图像素读到的原文）：
+#   Renews until            2026-12-10 22:16:23 (EST)
+#                           Renews in 6 days
+# 本正则只进 OBS 输出，判定逻辑一行不动；将来若切绝对日期判据，日期串直接比，
+# 别转 epoch —— 它带 (EST)/(EDT)，转时区会被 DST 咬。
+EXPIRY_RE = r"Renews\s+until\s+(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2})\s*\((EST|EDT)\)"
 _DATE_RES = (
     r"\d{4}-\d{2}-\d{2}",
     r"\d{1,2}/\d{1,2}/\d{2,4}",
@@ -1573,7 +1579,8 @@ def _date_like_hits(text, ctx=2):
 def dump_renewal_dom(page, tag):
     """只观测：抓当前页 DOM 文本，抽相对倒计时 + 所有像日期的行。不参与判定。"""
     obs = {"tag": tag, "ts": datetime.now().strftime("%Y%m%d-%H%M%S"),
-           "days": None, "date_hits": [], "text_len": 0, "files": []}
+           "days": None, "date_hits": [], "text_len": 0, "files": [],
+           "expiry_raw": None, "expiry_date": None, "expiry_zone": None}
     try:
         text = page.locator("body").inner_text()
     except Exception as e:
@@ -1585,6 +1592,15 @@ def dump_renewal_dom(page, tag):
     if m:
         obs["days"] = int(m.group(1))
     obs["date_hits"] = _date_like_hits(text)
+    me = None
+    try:
+        me = re.search(EXPIRY_RE, text)
+    except Exception as e:
+        print("🔎 OBS[%s] 到期日正则异常（不影响判定）: %s" % (tag, str(e)[:80]))
+    if me:
+        obs["expiry_raw"] = me.group(0).replace("\n", " ").strip()
+        obs["expiry_date"] = "%s %s" % (me.group(1), me.group(2))
+        obs["expiry_zone"] = me.group(3)
     for d in RENEWAL_OBS_DIRS:
         try:
             os.makedirs(d, exist_ok=True)
@@ -1596,6 +1612,9 @@ def dump_renewal_dom(page, tag):
             print("🔎 OBS[%s] 写 %s 失败: %s" % (tag, d, str(e)[:80]))
     print("🔎 OBS[%s] ts=%s text_len=%d days=%s hits=%d" % (
         tag, obs["ts"], obs["text_len"], obs["days"], len(obs["date_hits"])))
+    print("🔎 OBS[%s] expiry_raw=%s expiry_date=%s zone=%s" % (
+        tag, json.dumps(obs.get("expiry_raw"), ensure_ascii=False),
+        json.dumps(obs.get("expiry_date"), ensure_ascii=False), obs.get("expiry_zone")))
     for h in obs["date_hits"][:40]:
         print("🔎 OBS[%s] L%d match=%r ctx=%s" % (
             tag, h["line_no"], h["match"], json.dumps(h["context"], ensure_ascii=False)))
@@ -1605,15 +1624,28 @@ def dump_renewal_dom(page, tag):
 def report_renewal_obs(before, after):
     """before/after 观测写进 step summary 与日志。仍然只观测，不改判定。"""
     rows = ["", "## 续期页 DOM 观测（只观测、不影响 rc）", "",
-            "| 时点 | ts | 相对倒计时 | 日期串命中 | 文件 |", "|---|---|---|---|---|"]
+            "| 时点 | ts | 相对倒计时 | 到期日原文 | 日期串命中 | 文件 |",
+            "|---|---|---|---|---|---|"]
     for o in (before, after):
         if not o:
             continue
-        rows.append("| %s | %s | %s | %d | %s |" % (
+        rows.append("| %s | %s | %s | %s | %d | %s |" % (
             o.get("tag"), o.get("ts"), o.get("days"),
+            o.get("expiry_raw") or "-",
             len(o.get("date_hits") or []), ", ".join(o.get("files") or []) or "-"))
     print("🔎 OBS_SUMMARY before_days=%s after_days=%s" % (
         (before or {}).get("days"), (after or {}).get("days")))
+    print("🔎 OBS_SUMMARY before_expiry_raw=%s before_expiry_date=%s" % (
+        json.dumps((before or {}).get("expiry_raw"), ensure_ascii=False),
+        json.dumps((before or {}).get("expiry_date"), ensure_ascii=False)))
+    print("🔎 OBS_SUMMARY after_expiry_raw=%s after_expiry_date=%s" % (
+        json.dumps((after or {}).get("expiry_raw"), ensure_ascii=False),
+        json.dumps((after or {}).get("expiry_date"), ensure_ascii=False)))
+    _rj = (after or {}).get("reject") or (before or {}).get("reject")
+    print("🔎 OBS_SUMMARY reject_reason=%s reject_marker=%s reject_text=%s" % (
+        json.dumps(REJECT_REASON if _rj else None),
+        json.dumps((_rj or {}).get("marker"), ensure_ascii=False),
+        json.dumps((_rj or {}).get("text"), ensure_ascii=False)))
     for o in (before, after):
         if not o:
             continue
@@ -1628,6 +1660,42 @@ def report_renewal_obs(before, after):
                 f.write("\n".join(rows) + "\n")
         except Exception as e:
             print("🔎 OBS_SUMMARY 写 step summary 失败: %s" % str(e)[:80])
+
+
+# ── 2026-12-04 · 被拒识别：站点把出口判成 VPN/proxy 时直接拒续 ─────────────
+# 现场证据（run 174/175 的 confirm_after.png，从截图像素读到的原文）：
+#   Action blocked: your network is flagged (VPN, proxy) and is not allowed to renew a VPS.
+# 旧代码全文对 blocked / flagged / not allowed to renew 零命中，只能把「被拒」记成
+# 「天数未变 → 空跑」，红灯因此一直指向错的原因。本段只负责识别，rc 由调用方决定。
+REJECT_MARKERS = ("Action blocked", "not allowed to renew", "your network is flagged")
+REJECT_REASON = "rejected_exit_dirty"
+LAST_REJECT = {"marker": None, "text": "", "tag": None}
+
+
+def detect_reject_banner(page, tag=""):
+    """读 body 文本找「出口被判脏 → 被站点拒绝」的 banner。
+
+    只看不判：返回值与 LAST_REJECT 交给调用方决定怎么用。
+    全程就地吞异常 —— 识别失败绝不允许把续期成功路径带偏。
+    """
+    hit_marker, hit_text = None, ""
+    LAST_REJECT.update({"marker": None, "text": "", "tag": tag})
+    try:
+        text = page.locator("body").inner_text() or ""
+    except Exception as e:
+        print("🔎 REJECT 读页面失败: %s" % str(e)[:80])
+        return None, ""
+    for mk in REJECT_MARKERS:
+        idx = text.find(mk)
+        if idx >= 0:
+            hit_marker = mk
+            hit_text = text[idx:idx + 200].replace("\n", " ").strip()
+            break
+    if hit_marker:
+        LAST_REJECT.update({"marker": hit_marker, "text": hit_text, "tag": tag})
+        print("🔎 REJECT reason=%s marker=%r tag=%s" % (REJECT_REASON, hit_marker, tag))
+        print("🔎 REJECT text=%r" % hit_text)
+    return hit_marker, hit_text
 
 
 def _try_renew_session(page, attempt, initial_days):
@@ -1719,7 +1787,12 @@ def _try_renew_session(page, attempt, initial_days):
                 except Exception as e:
                     print(f"   ❌ Confirm 未能点击: {e}")
 
+            reject_hit = (None, "")   # 出口脏判据槽位；无命中保持 (None, "")
             save_screenshot(page, "confirm_after")
+            try:
+                reject_hit = detect_reject_banner(page, "confirm_click")
+            except Exception as _e:
+                print("🔎 REJECT 检测失败（不影响判定）: %s" % _e)
 
             page.wait_for_timeout(3000)
             try:
@@ -1755,7 +1828,16 @@ def _try_renew_session(page, attempt, initial_days):
                 page.wait_for_timeout(8000)
 
             try:
+                try:
+                    _rj2 = detect_reject_banner(page, "after_reload")
+                except Exception as _e:
+                    _rj2 = (None, "")
+                    print("🔎 REJECT 二次检测失败（不影响判定）: %s" % _e)
+                if _rj2[0]:
+                    reject_hit = _rj2
                 obs_after = dump_renewal_dom(page, "after")
+                obs_after["reject"] = ({"marker": reject_hit[0], "text": reject_hit[1]}
+                                       if reject_hit[0] else None)
                 report_renewal_obs(locals().get("obs_before"), obs_after)
             except Exception as _e:
                 print("🔎 OBS after 失败（不影响判定）: %s" % _e)
@@ -1767,6 +1849,12 @@ def _try_renew_session(page, attempt, initial_days):
             # Openworld FAQ：7 天周期，「Renewal is free and can be done once every
             # 24 hours to reset the countdown」。所以天数没变最常见的原因是冷却没过，
             # 那是正常节奏，不能算失败、更不能推高熔断计数。
+            if reject_hit[0]:
+                # 站点把出口判成 VPN/proxy：点了 Confirm 也不会续。
+                # 它不是空跑，是失败 —— 所以由调用方走 rc=1，不进 noop_streak。
+                print("🔎 REJECT 判定为被拒（出口脏），本实例不进 noop_streak")
+                return "rejected"
+
             hint_blob = ""
             try:
                 hint_blob = (page.locator("body").inner_text() or "").lower()
@@ -1873,6 +1961,14 @@ def try_renew_captcha(page, initial_days, max_attempts=12):
         if r == "submitted":
             print(f"   ℹ️ 第 {attempt} 次会话已提交续期请求，停止重试")
             return "submitted"
+
+        # ★ v27: 被站点拒续（出口被判脏）时终局返回，不再重试。
+        # 一轮内出口固定（mihomo 按轮 pin 节点，_reset_ws_state 只重置会话不换出口），
+        # 再跑一轮必然同结果；不拦的话会跑满 12 次会话再 return False，
+        # 外层 fail_streak +1、两轮命中熔断静默停手 —— 正是本 PR 要消灭的那件事。
+        if r == "rejected":
+            print(f"   ℹ️ 第 {attempt} 次会话被站点拒绝（出口脏），停止重试")
+            return "rejected"
 
         if attempt < max_attempts:
             _reset_ws_state()
@@ -2025,6 +2121,7 @@ def main() -> int:
         submitted_noops = 0
         # 危险档空跑计数（天数未知 / ≤2 天 / 连续≥2 轮）：只决定 rc，不进 fail_streak
         submitted_rc1 = 0
+        rejected = 0   # 被站点拒绝（出口脏）：rc=1，但不进 fail_streak / noop_streak
         try:
             if not login(page):
                 send_telegram_message("❌ 登录流程失败")
@@ -2174,6 +2271,18 @@ def main() -> int:
                             f"⚠️ 本轮未确认生效（非成功）\n实例: {url}\n"
                             f"剩余 {days} 天，验证码已过、Confirm 已点但天数未变\n"
                             f"连续第 1 轮；下一轮仍不生效或天数 ≤2 天将升级为红灯")
+                elif ok == "rejected":
+                    # 站点把出口判成 VPN/proxy 时直接拒续（banner: Action blocked）。
+                    # 与「空跑」分开计：既不推 noop_streak（不是空转），也不推
+                    # fail_streak（熔断是静默停手，快到期时停手等于没人管）。
+                    rejected += 1
+                    _rj = dict(LAST_REJECT)
+                    print(f"🔎 REJECT 实例被拒（出口脏）: {url}")
+                    send_telegram_message(
+                        f"🚨 续期被站点拒绝 · 出口被判 VPN/proxy\n实例: {url}\n"
+                        f"reason: {REJECT_REASON}\n"
+                        f"页面原文: {(_rj.get('text') or '')[:200]}\n"
+                        f"下一轮换 proxy=false 的干净出口再试，别连发")
                 else:
                     print("❌ 续期失败")
                     failures += 1
@@ -2204,6 +2313,10 @@ def main() -> int:
     # 本轮只要有一台空跑 → 计数累计到 round_noop_streak；全部健康 → 归零。
     write_noop_streak(round_noop_streak if submitted_noops else 0)
 
+    if rejected:
+        print(f"\n🚨 本轮 {rejected} 台被站点拒绝（出口被判 VPN/proxy）→ rc=1"
+              f"（reason={REJECT_REASON}；不计入熔断，也不计入空跑）")
+        return 1
     if failures:
         streak = read_fail_streak() + 1
         write_fail_streak(streak)
