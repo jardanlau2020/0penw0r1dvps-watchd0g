@@ -1962,6 +1962,14 @@ def try_renew_captcha(page, initial_days, max_attempts=12):
             print(f"   ℹ️ 第 {attempt} 次会话已提交续期请求，停止重试")
             return "submitted"
 
+        # ★ v27: 被站点拒续（出口被判脏）时终局返回，不再重试。
+        # 一轮内出口固定（mihomo 按轮 pin 节点，_reset_ws_state 只重置会话不换出口），
+        # 再跑一轮必然同结果；不拦的话会跑满 12 次会话再 return False，
+        # 外层 fail_streak +1、两轮命中熔断静默停手 —— 正是本 PR 要消灭的那件事。
+        if r == "rejected":
+            print(f"   ℹ️ 第 {attempt} 次会话被站点拒绝（出口脏），停止重试")
+            return "rejected"
+
         if attempt < max_attempts:
             _reset_ws_state()
             try:
