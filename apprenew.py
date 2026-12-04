@@ -1691,7 +1691,11 @@ def _try_renew_session(page, attempt, initial_days):
             print(f"   🎉 全部通过！token 长度={len(token)}")
 
             save_screenshot(page, "confirm_before")
-            obs_before = dump_renewal_dom(page, "before")  # 只观测，不参与判定
+            try:
+                obs_before = dump_renewal_dom(page, "before")
+            except Exception as _e:
+                obs_before = None
+                print("🔎 OBS before 失败（不影响判定）: %s" % _e)
 
             confirm_ok = False
             for sel in ("button.btn-primary:has-text('Confirm Renewal')",
@@ -1750,8 +1754,11 @@ def _try_renew_session(page, attempt, initial_days):
                         break
                 page.wait_for_timeout(8000)
 
-            obs_after = dump_renewal_dom(page, "after")  # 只观测，不参与判定
-            report_renewal_obs(locals().get("obs_before"), obs_after)  # 只观测
+            try:
+                obs_after = dump_renewal_dom(page, "after")
+                report_renewal_obs(locals().get("obs_before"), obs_after)
+            except Exception as _e:
+                print("🔎 OBS after 失败（不影响判定）: %s" % _e)
             if new_days is not None:
                 print(f"   ✅ 续期成功！{initial_days} → {new_days} 天")
                 return True
