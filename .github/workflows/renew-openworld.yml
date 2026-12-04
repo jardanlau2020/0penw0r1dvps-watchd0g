@@ -53,6 +53,21 @@ jobs:
         run: |
           patchright install --with-deps chromium || playwright install --with-deps chromium
 
+      # ── 跨轮次熔断计数 ──────────────────────────────────────────────
+      # 连续 2 轮 cron 失败就停手（B7）。单轮内部仍给足上游 12 次重试。
+      # 熔断后静默 return 0（不报红），每 7 轮发一条 TG 提醒 + 写 STEP_SUMMARY。
+      - name: ♻️ 恢复熔断计数
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ow_fail_streak.txt
+            ow_noop_streak.txt
+            ow_clean_node.txt
+            ow_bad_nodes.txt
+          key: owfail-${{ github.run_id }}
+          restore-keys: |
+            owfail-
+
       # ── 家宽出口（mihomo）────────────────────────────────────────────
       # Discord 用户 token 从 GHA 机房 IP（Azure 20.99.x.x）发起会话，会被判异常
       # 并吊销；所以 Discord OAuth 与后续所有请求都走住宅出口。
@@ -141,52 +156,196 @@ jobs:
           DIRECT_IP="$(curl -s --max-time 8 https://api.ipify.org || echo '')"
           echo "📡 直连出口 IP: ${DIRECT_IP:-未知}"
           
+          # ── 出口选点 v2：warm start + fail-fast + 黑名单 ───────────────────
+          # 实测依据（2026-12-04，见 out/mihomo-exit-selection-20261204/）：
+          #  · 🏠 家宽自动 是 type:fallback；mihomo 的 PUT /proxies 收的是
+          #    outboundgroup.SelectAble（proxies.go L85），fallback 有 Set()，
+          #    所以钉得住 —— 本机实测 204，now/fixed 同步变更。
+          #  · 但钉的是 selected：该节点一旦健康检查失败，mihomo 会静默清空
+          #    selected 并回落到列表顺序第一个（fallback.go L112-119）。
+          #    钉不是死钉，所以必须「钉 + 验」，验不过就换。
+          #  · 冷启动 now = 列表头（本机 1s 读到的就是 JP-家宽-01），
+          #    与延迟、与干净度都无关 —— 不能靠 fallback 自己挑。
+          #  · 脏节点拿到 IP 之后再等 5x12s 没有意义；死节点也只给到 3 探。
+          #  · set -e 提醒：本步骤由 GitHub 的 bash -e -o pipefail 执行，凡是
+          #    「预期可能失败」的取值一律带 || true，免得静默炸掉整个步骤。
+          #  · jq 提醒：判 false/true 一律用 `| tostring`，**不要用 jq 的默认值运算符** ——
+          #    那个运算符（两个斜杠）把布尔 false 当假值换掉，会把干净的 false 变成
+          #    null，整个预检就会恒判 dirty、一轮也续不了。
+          #    缺字段时 tostring 本来就给 null，fail-closed 不受影响。
           CTL="http://127.0.0.1:9090"
-          SEL=$(python3 -c "import urllib.parse;print(urllib.parse.quote('🚀 节点选择'))")
-          HOMEG=$(python3 -c "import urllib.parse;print(urllib.parse.quote('🏠 家宽自动'))")
-          
-          probe_egress() {
-            P_IP="$(curl -s --max-time 12 -x http://127.0.0.1:7890 https://api.ipify.org || echo '')"
-            P_INFO='{}'
-            P_HOSTING=''
-            P_PROXY=''
-            if [ -n "$P_IP" ]; then
-              P_INFO=$(curl -s --max-time 15 -x http://127.0.0.1:7890 \
-                'http://ip-api.com/json/?fields=status,query,country,isp,org,as,hosting,proxy' || echo '{}')
-              P_HOSTING=$(echo "$P_INFO" | jq -r '.hosting | tostring')
-              P_PROXY=$(echo "$P_INFO" | jq -r '.proxy | tostring')
-            fi
+          q() { python3 -c "import sys,urllib.parse;print(urllib.parse.quote(sys.argv[1]))" "$1"; }
+
+          PJ="$(curl -s --max-time 10 "$CTL/proxies" || echo '{}')"
+          SEL=$(printf '%s' "$PJ" | jq -r '.proxies|to_entries[]|select(.value.type=="Selector")|.key' | head -1 || true)
+          HOMEG=$(printf '%s' "$PJ" | jq -r '.proxies|to_entries[]|select(.value.type=="Fallback")|.key' | head -1 || true)
+          if [ -z "$SEL" ] || [ -z "$HOMEG" ]; then
+            echo "❌ 认不出 节点选择(Selector) / 家宽自动(Fallback)"
+            printf '%s' "$PJ" | jq -r '.proxies|to_entries[]|"\(.value.type)\t\(.key)\t\(.value.all|length)"' || true
+            exit 1
+          fi
+          echo "🔎 组: selector=$SEL fallback=$HOMEG"
+
+          pin() {  # $1=组名 $2=节点名 → HTTP 码
+            curl -s -o /dev/null -w '%{http_code}' -X PUT "$CTL/proxies/$(q "$1")" \
+              -H 'Content-Type: application/json' \
+              --data-binary "$(jq -nc --arg n "$2" '{name:$n}')" || true
           }
-          
-          # 🚀 节点选择 默认可能落在 vless 那一跳（出口是 WARP），先钉到 🏠 家宽自动
-          curl -s -X PUT "$CTL/proxies/$SEL" -H "Content-Type: application/json" \
-            --data-binary '{"name":"🏠 家宽自动"}' || true
-          
-          # OpenVPN 握手要几十秒；逐个候候选节点等，别用单次 curl 判死
-          PROXY_IP=""; info='{}'; hosting=''; proxy=''
-          for cand in "🏠 KR-家宽-13" "🏠 KR-家宽-04" "🏠 KR-家宽-06" "🏠 JP-家宽-25" "🏠 KR-家宽-14" "🏠 JP-家宽-21"; do
-            echo "🔁 候选节点: $cand"
-            curl -s -X PUT "$CTL/proxies/$HOMEG" -H "Content-Type: application/json" \
-              --data-binary "{\"name\":\"$cand\"}" || true
-            for t in 1 2 3 4 5; do
-              sleep 10
-              probe_egress
-              if [ -n "$P_IP" ]; then
-                echo "   [$cand #$t] ip=$P_IP hosting=$P_HOSTING proxy=$P_PROXY"
-                PROXY_IP="$P_IP"; info="$P_INFO"; hosting="$P_HOSTING"; proxy="$P_PROXY"
-                if [ "$P_HOSTING" = "false" ] && [ "$P_PROXY" = "false" ]; then break; fi
-              fi
-            done
-            if [ "$hosting" = "false" ] && [ "$proxy" = "false" ]; then break; fi
+
+          # 🚀 节点选择 → 🏠 家宽自动（默认可能落在 vless 那跳，出口是 WARP）
+          c=$(pin "$SEL" "$HOMEG")
+          echo "pin 节点选择 → 家宽自动: pin_http=$c"
+          [ "$c" = "204" ] || { echo "❌ 节点选择 钉不进去（pin_http=$c）"; exit 1; }
+
+          # 候选顺序：上次干净节点 → 组内顺序，去掉黑名单
+          mapfile -t BAD < <(cat ow_bad_nodes.txt 2>/dev/null || true)
+          mapfile -t MEMBERS < <(curl -s --max-time 10 "$CTL/proxies/$(q "$HOMEG")" | jq -r '.all[]' || true)
+          if [ "${#MEMBERS[@]}" -eq 0 ]; then
+            echo "❌ 家宽组内成员读不到（mihomo 没答 / 组名对不上）"
+            exit 1
+          fi
+
+          # warm start：缓存的是**文件** ow_clean_node.txt，不是环境变量 —— 必须读进来。
+          # （环境变量 OW_CLEAN_NODE 保留给手动跑，优先于文件。）
+          WARM="${OW_CLEAN_NODE:-}"
+          if [ -z "$WARM" ] && [ -s ow_clean_node.txt ]; then WARM="$(head -1 ow_clean_node.txt || true)"; fi
+
+          CANDIDATES=()
+          [ -n "$WARM" ] && CANDIDATES+=("$WARM")
+          for n in "${MEMBERS[@]}"; do
+            skip=0
+            for b in "${BAD[@]}"; do [ "$b" = "$n" ] && skip=1 && break; done
+            for b in "${CANDIDATES[@]}"; do [ "$b" = "$n" ] && skip=1 && break; done
+            [ "$skip" = 1 ] || CANDIDATES+=("$n")
           done
-          
+
+          # 自救：黑名单若把整组吃光，候选就是空的 → 清空黑名单重排，别让一轮永久红。
+          if [ "${#CANDIDATES[@]}" -eq 0 ]; then
+            echo "⚠️ 候选为空（黑名单吃光了全部 ${#MEMBERS[@]} 个成员）→ 清空黑名单重排"
+            : > ow_bad_nodes.txt
+            CANDIDATES=("${MEMBERS[@]}")
+            BAD=()   # 文件已清空，内存里的旧名单也要清 —— 否则日志打「黑名单 5」而文件是空的
+          fi
+          echo "🎯 候选数 ${#CANDIDATES[@]}（组内 ${#MEMBERS[@]}，黑名单 ${#BAD[@]}，warm=${WARM:-none}）"
+
+          PROXY_IP=""; PROXY_NODE=""; info='{}'; hosting=''; proxy=''; N=0
+          # N8 兜底：拿到 IP、但 ip-api 全程限流的候选。它多半只是配额用光，不是死节点。
+          # 限流按出口 IP 计配额，下一个候选是另一份配额 —— 所以不能一遇到限流就 break，
+          # 那等于把本来能续的一轮主动放弃，而且失败得很安静（unknown 而不是报错）。
+          # 这些候选只在「全组都没找到干净出口」时才启用，用来交预检判 unknown。
+          FALLBACK_IP=""; FALLBACK_NODE=""
+          for cand in "${CANDIDATES[@]}"; do
+            N=$((N+1)); [ "$N" -gt 8 ] && { echo "⏹ 已试 8 个，停"; break; }
+
+            c=$(pin "$HOMEG" "$cand")
+            if [ "$c" != "204" ]; then
+              echo "🔁 [$N] $cand  pin_http=$c（名字不在组里，跳过）"; continue
+            fi
+
+            # 握手要几十秒（见本步开头「家宽自动」的说明），6s 就探会误杀慢节点 → 10s × 3 探。
+            # 拿到 IP 就 break，不再多等；拿不到才用满 3 探。
+            P_IP=""; P_SEEN_IP=""; P_INFO='{}'; P_HOSTING=''; P_PROXY=''; P_ST=''
+            for t in 1 2 3; do
+              sleep 10
+              P_IP="$(curl -s --max-time 8 -x http://127.0.0.1:7890 https://api.ipify.org || echo '')"
+              [ -n "$P_IP" ] || continue
+              # 拿到了 IP 就记住它：后面 ip-api 限流时还要靠它当出口。
+              # 不记的话「限流」会被当成「死节点」写进黑名单。
+              P_SEEN_IP="$P_IP"
+              P_INFO=$(curl -s --max-time 12 -x http://127.0.0.1:7890 \
+                'http://ip-api.com/json/?fields=status,query,country,isp,org,as,hosting,proxy,mobile' || echo '{}')
+              # 限流时 ip-api 回 status=fail 且没有 proxy/hosting —— 那不是「脏」，是「没问到」。
+              P_ST=$(printf '%s' "$P_INFO" | jq -r '.status // "fail"' || echo fail)
+              if [ "$P_ST" != "success" ]; then
+                echo "   ⚠️ ip-api status=$P_ST（限流/失败），本次当未取到，继续下一探"
+                P_IP=""; continue
+              fi
+              P_HOSTING=$(printf '%s' "$P_INFO" | jq -r '.hosting | tostring' || echo null)
+              P_PROXY=$(printf '%s' "$P_INFO" | jq -r '.proxy   | tostring' || echo null)
+              break
+            done
+
+            echo "🔁 [$N] $cand  pin_http=204 ip=${P_IP:-none} hosting=${P_HOSTING:-none} proxy=${P_PROXY:-none}"
+            # 拿到 IP 但 ip-api 全程限流 —— 这不是死节点，**不记黑名单**。
+            # 也不能在这里 break：后面候选是另一份配额，可能就有干净的。
+            # 先暂存兜底，继续往下找；最后真没干净出口才用它，交预检判 unknown
+            # （fail-closed，照样不会点 Confirm），而不是 exit 1 把 OBS 全丢掉。
+            if [ -z "$P_IP" ] && [ -n "$P_SEEN_IP" ]; then
+              echo "   🔎 $cand 有 IP（$P_SEEN_IP）但 ip-api 限流 → 暂存兜底，继续找干净节点"
+              if [ -z "$FALLBACK_IP" ]; then
+                FALLBACK_IP="$P_SEEN_IP"; FALLBACK_NODE="$cand"
+              fi
+              continue
+            fi
+            if [ -z "$P_IP" ]; then
+              echo "   ❌ $cand 零 IP（死节点）→ 记黑名单"
+              echo "$cand" >> ow_bad_nodes.txt
+              continue
+            fi
+            PROXY_IP="$P_IP"; PROXY_NODE="$cand"; info="$P_INFO"; hosting="$P_HOSTING"; proxy="$P_PROXY"
+            if [ "$P_HOSTING" = "false" ] && [ "$P_PROXY" = "false" ]; then
+              echo "✅ 干净出口：$P_IP ($cand)"
+              echo "$cand" > ow_clean_node.txt
+              break
+            fi
+            echo "$cand" >> ow_bad_nodes.txt
+          done
+
+          # N8 收尾：全组都没找到干净节点，但有「拿到 IP、info 拿不到」的候选 → 用它。
+          # 不 exit 1：那样 python 步整步跳过、OBS before/after 与截图全拿不到，
+          # 与「脏了硬退」同一个后果。交给 precheck 判 unknown，由 apprenew.py 拦在 Confirm 前。
+          if [ -z "$PROXY_IP" ] && [ -n "$FALLBACK_IP" ]; then
+            echo "🔎 无干净出口，用兜底 $FALLBACK_IP（$FALLBACK_NODE）→ 交预检判"
+            PROXY_IP="$FALLBACK_IP"; PROXY_NODE="$FALLBACK_NODE"
+            info='{}'; hosting='unknown'; proxy='unknown'
+          fi
+
+          # 把 mihomo 钉回**最终选中的那个节点**。
+          # 循环是逐个 pin 过去的，结束时钉的是最后一个候选；若最后选中不是它
+          # （兜底 / 更早的脏节点），日志里的 IP 和实际出口就会不一致，
+          # 下面的 precheck 打的是实际出口 —— 三处对不上，排查时会绕弯。
+          if [ -n "$PROXY_NODE" ]; then
+            _rp=$(pin "$HOMEG" "$PROXY_NODE" || echo err)
+            [ "$_rp" = "204" ] || echo "⚠️ 钉回 $PROXY_NODE 返回 $_rp（出口可能不是它，以 precheck 实测为准）"
+          fi
+          if [ -f ow_bad_nodes.txt ]; then
+            tail -n 20 ow_bad_nodes.txt > ow_bad_nodes.tmp 2>/dev/null || true
+            if [ -s ow_bad_nodes.tmp ]; then mv -f ow_bad_nodes.tmp ow_bad_nodes.txt; else rm -f ow_bad_nodes.tmp; fi
+          fi
+
           echo "📡 家宽出口 IP: ${PROXY_IP:-未知}"
           echo "出口详情: $info"
-          if [ -z "$PROXY_IP" ]; then echo "❌ 家宽出口不通（已轮候 6 个住宅节点、每个等 50s）"; exit 1; fi
-          if [ "$PROXY_IP" = "$DIRECT_IP" ]; then echo "❌ 出口 IP 与直连相同，代理没生效，直接失败退出"; exit 1; fi
-          if [ "$hosting" != "false" ]; then echo "❌ 出口不是住宅（hosting=$hosting），失败退出"; exit 1; fi
-          if [ "$proxy" != "false" ]; then echo "⚠️ 出口被标记 proxy=$proxy —— openworld 会拒绝续期，本轮继续跑以取证据"; fi
-          echo "✅ 家宽出口就绪：$PROXY_IP (proxy=$proxy)"
+          if [ -z "$PROXY_IP" ]; then echo "❌ 家宽出口全不通（${#CANDIDATES[@]} 个候选零 IP）"; exit 1; fi
+          if [ "$PROXY_IP" = "$DIRECT_IP" ]; then echo "❌ 出口 IP 与直连相同，代理没生效"; exit 1; fi
+          # 非住宅出口**不在这里硬退**：硬退就丢掉了 OBS before/after 与截图。
+          # 判据交给下面的 precheck，由 apprenew.py 在点 Confirm 之前拦下。
+          # N9：兜底路径上 hosting 是 unknown（没问到），不能打成「不是住宅」——
+          #      那会把「不知道」说成「已经判定了」。
+          if [ "$hosting" != "false" ]; then
+            echo "🔎 出口未判定为住宅（hosting=${hosting:-unknown}）→ 不硬退，交预检判定"
+          fi
+
+          # ── 出口预检：判据的唯一真源是 precheck_exit.sh ────────────────────
+          # 脏/未知都**不硬退 workflow**：只把 EXIT_PRECHECK 交给 apprenew.py，
+          # 由它在点 Confirm 前拦下。硬退就拿不到 OBS before、截图与 STEP_SUMMARY。
+          # 注意 set -e：precheck_exit 返回 1 会被当成步骤失败，必须用 || 接住。
+          if [ -f ./precheck_exit.sh ]; then
+            . ./precheck_exit.sh
+            _prc=0
+            precheck_exit || _prc=$?
+          else
+            echo "🔎 PRECHECK 找不到 precheck_exit.sh → unknown（fail-closed）"
+            _prc=2
+          fi
+          case "$_prc" in
+            0) echo "EXIT_PRECHECK=clean"   >> "$GITHUB_ENV"
+               echo "✅ 出口预检 clean：proxy=false hosting=false" ;;
+            1) echo "EXIT_PRECHECK=dirty"   >> "$GITHUB_ENV"
+               echo "🔎 REJECT 预检：出口脏 → 不点 Confirm（rejected_exit_dirty_precheck）" ;;
+            *) echo "EXIT_PRECHECK=unknown" >> "$GITHUB_ENV"
+               echo "🔎 REJECT 预检：出口未知 → 不点 Confirm（rejected_exit_dirty_precheck）" ;;
+          esac
+          echo "✅ 家宽出口就绪：$PROXY_IP (proxy=$proxy precheck_rc=$_prc)"
           # 只让业务请求走代理；GitHub / Telegram 走直连。
           # 冷王审 #6 时指出：GITHUB_ENV 的 HTTP(S)_PROXY 是全局生效的，
           # 会把 upload-artifact（node action）和 Telegram 推送也拽进代理，
@@ -205,19 +364,6 @@ jobs:
           echo "NO_PROXY=$NO_PROXY_LIST"            >> "$GITHUB_ENV"
           echo "no_proxy=$NO_PROXY_LIST"            >> "$GITHUB_ENV"
           echo "NODE_PROXY_IP=$PROXY_IP"            >> "$GITHUB_ENV"
-      # ── 跨轮次熔断计数 ──────────────────────────────────────────────
-      # 连续 2 轮 cron 失败就停手（B7）。单轮内部仍给足上游 12 次重试。
-      # 熔断后静默 return 0（不报红），每 7 轮发一条 TG 提醒 + 写 STEP_SUMMARY。
-      - name: ♻️ 恢复熔断计数
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            ow_fail_streak.txt
-            ow_noop_streak.txt
-          key: owfail-${{ github.run_id }}
-          restore-keys: |
-            owfail-
-
       - name: 🔄 运行续期脚本
         env:
           DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
@@ -242,6 +388,8 @@ jobs:
           path: |
             ow_fail_streak.txt
             ow_noop_streak.txt
+            ow_clean_node.txt
+            ow_bad_nodes.txt
           key: owfail-${{ github.run_id }}
 
       - name: 🧪 上传 DOM 侦察结果

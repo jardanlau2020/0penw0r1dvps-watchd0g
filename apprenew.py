@@ -1669,6 +1669,12 @@ def report_renewal_obs(before, after):
 # 「天数未变 → 空跑」，红灯因此一直指向错的原因。本段只负责识别，rc 由调用方决定。
 REJECT_MARKERS = ("Action blocked", "not allowed to renew", "your network is flagged")
 REJECT_REASON = "rejected_exit_dirty"
+# ★ v28（PR #15）：出口预检判脏 —— 与 #14 的 rejected 同一把尺子：rc=1 让人看，
+# 失败是环境问题不是空转。实际效果（不是「不动」而是）：跑到末尾时
+# write_noop_streak 已经把 noop_streak 写成 0（round_noop_streak=0），
+# fail_streak 不增（提前返回发生在 write_fail_streak 之前）。
+# 差别只在判据时点：这条在点 Confirm 之前。
+PRECHECK_REASON = "rejected_exit_dirty_precheck"
 LAST_REJECT = {"marker": None, "text": "", "tag": None}
 
 
@@ -1764,6 +1770,27 @@ def _try_renew_session(page, attempt, initial_days):
             except Exception as _e:
                 obs_before = None
                 print("🔎 OBS before 失败（不影响判定）: %s" % _e)
+
+            # ★ v28（PR #15）：workflow 侧的 precheck_exit.sh 已把出口干净度
+            # 写进 EXIT_PRECHECK。读到 dirty/unknown 就不点 Confirm —— 脏出口
+            # 点下去必然被 banner 拒，白烧一次续期请求和一次 captcha。
+            # 读不到（本地跑 / 手动跑 / 旧 workflow）一律按老行为继续，
+            # 不能把「没有预检」的场合也判死。
+            _pc = (os.environ.get("EXIT_PRECHECK") or "").strip().lower()
+            if _pc and _pc != "clean":
+                print(f"   🔎 出口预检={_pc} → 不点 Confirm（{PRECHECK_REASON}）")
+                save_screenshot(page, "precheck_skip_confirm")
+                # B6：「不硬退」的全部理由就是保住 OBS before/after 与台账，
+                # 所以这条提前返回路径也必须自己把 after 与对比跑掉 ——
+                # 否则只留下 before 一张截图，等于没保。此处没点 Confirm，
+                # after 是「停在 Confirm 前的页面状态」，与正常路径（点完之后）
+                # 语义不同，但足以证明「已经走到 Confirm 这一步、但没点」。
+                try:
+                    _obs_after = dump_renewal_dom(page, "after")
+                    report_renewal_obs(locals().get("obs_before"), _obs_after)
+                except Exception as _e:
+                    print(f"🔎 OBS after 失败（不影响判定）: {_e}")
+                return "precheck_dirty"
 
             confirm_ok = False
             for sel in ("button.btn-primary:has-text('Confirm Renewal')",
@@ -1966,9 +1993,15 @@ def try_renew_captcha(page, initial_days, max_attempts=12):
         # 一轮内出口固定（mihomo 按轮 pin 节点，_reset_ws_state 只重置会话不换出口），
         # 再跑一轮必然同结果；不拦的话会跑满 12 次会话再 return False，
         # 外层 fail_streak +1、两轮命中熔断静默停手 —— 正是本 PR 要消灭的那件事。
+        # ★ v28：precheck_dirty 与 rejected 同性质 —— 一轮内出口固定，重试必
+        # 同结果；不在这里短路就会跑满 12 次会话再 return False，外层当成真失败。
+        # 两个分支各写各的 return，保留字面量，方便审计与静态比对。
         if r == "rejected":
             print(f"   ℹ️ 第 {attempt} 次会话被站点拒绝（出口脏），停止重试")
             return "rejected"
+        if r == "precheck_dirty":
+            print(f"   ℹ️ 第 {attempt} 次会话出口预检判脏（未点 Confirm），停止重试")
+            return "precheck_dirty"
 
         if attempt < max_attempts:
             _reset_ws_state()
@@ -2122,6 +2155,7 @@ def main() -> int:
         # 危险档空跑计数（天数未知 / ≤2 天 / 连续≥2 轮）：只决定 rc，不进 fail_streak
         submitted_rc1 = 0
         rejected = 0   # 被站点拒绝（出口脏）：rc=1，但不进 fail_streak / noop_streak
+        precheck_dirty = 0    # 出口预检判脏（未点 Confirm）：同一把尺子
         try:
             if not login(page):
                 send_telegram_message("❌ 登录流程失败")
@@ -2271,6 +2305,16 @@ def main() -> int:
                             f"⚠️ 本轮未确认生效（非成功）\n实例: {url}\n"
                             f"剩余 {days} 天，验证码已过、Confirm 已点但天数未变\n"
                             f"连续第 1 轮；下一轮仍不生效或天数 ≤2 天将升级为红灯")
+                elif ok == "precheck_dirty":
+                    # workflow 的 precheck_exit.sh 判出口脏/未知 → 根本没点 Confirm。
+                    # 与 #14 的 rejected 同形：rc=1 让人看；到末尾 noop_streak 会被
+                    # write_noop_streak 写成 0（round_noop_streak=0），fail_streak 不增。
+                    precheck_dirty += 1
+                    print(f"🔎 PRECHECK 实例跳过续期（出口预检非 clean）: {url}")
+                    send_telegram_message(
+                        f"🚨 续期跳过 · 出口预检判脏\n实例: {url}\n"
+                        f"reason: {PRECHECK_REASON}\n"
+                        f"未点击 Confirm（EXIT_PRECHECK 非 clean）")
                 elif ok == "rejected":
                     # 站点把出口判成 VPN/proxy 时直接拒续（banner: Action blocked）。
                     # 与「空跑」分开计：既不推 noop_streak（不是空转），也不推
@@ -2313,6 +2357,10 @@ def main() -> int:
     # 本轮只要有一台空跑 → 计数累计到 round_noop_streak；全部健康 → 归零。
     write_noop_streak(round_noop_streak if submitted_noops else 0)
 
+    if precheck_dirty:
+        print(f"\n🚨 本轮 {precheck_dirty} 台因出口预检判脏跳过续期 → rc=1"
+              f"（reason={PRECHECK_REASON}；noop_streak 已清零，fail_streak 不增）")
+        return 1
     if rejected:
         print(f"\n🚨 本轮 {rejected} 台被站点拒绝（出口被判 VPN/proxy）→ rc=1"
               f"（reason={REJECT_REASON}；不计入熔断，也不计入空跑）")
