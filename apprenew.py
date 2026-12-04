@@ -1540,6 +1540,96 @@ def _handle_one_stage(page, meta, frames, tag="", align_idx=0):
 
 # ================= 多 stage 会话 =================
 
+# ── 2026-12-04 · 只观测：续期页 DOM 到期日取样 ─────────────────────────
+# 契约（大D 12-04 定）：本段只写文件 / 写 step summary / 打日志。
+# 返回值不得参与任何判定 —— 不改 rc、不改 fail_streak、不改 noop_streak。
+# 目的：拿到真实 DOM 文本后，绝对到期日正则才不是猜的。
+RENEWAL_OBS_DIRS = ("refs", "screenshots")
+_DATE_RES = (
+    r"\d{4}-\d{2}-\d{2}",
+    r"\d{1,2}/\d{1,2}/\d{2,4}",
+    r"[A-Z][a-z]{2,8}\.?\s+\d{1,2},?\s+\d{4}",
+    r"\d{1,2}\s+[A-Z][a-z]{2,8}\.?,?\s+\d{4}",
+)
+
+
+def _date_like_hits(text, ctx=2):
+    lines = text.splitlines()
+    hits = []
+    seen = set()
+    for i, line in enumerate(lines):
+        for pat in _DATE_RES:
+            for m in re.finditer(pat, line):
+                key = (i, m.group(0))
+                if key in seen:
+                    continue
+                seen.add(key)
+                lo, hi = max(0, i - ctx), min(len(lines), i + ctx + 1)
+                hits.append({"line_no": i + 1, "match": m.group(0),
+                             "pattern": pat, "context": lines[lo:hi]})
+    return hits
+
+
+def dump_renewal_dom(page, tag):
+    """只观测：抓当前页 DOM 文本，抽相对倒计时 + 所有像日期的行。不参与判定。"""
+    obs = {"tag": tag, "ts": datetime.now().strftime("%Y%m%d-%H%M%S"),
+           "days": None, "date_hits": [], "text_len": 0, "files": []}
+    try:
+        text = page.locator("body").inner_text()
+    except Exception as e:
+        obs["error"] = str(e)[:120]
+        print("🔎 OBS[%s] 取 DOM 失败: %s" % (tag, obs["error"]))
+        return obs
+    obs["text_len"] = len(text)
+    m = re.search(r"[Rr]enews?\s+in\s+(\d+)\s+days?", text)
+    if m:
+        obs["days"] = int(m.group(1))
+    obs["date_hits"] = _date_like_hits(text)
+    for d in RENEWAL_OBS_DIRS:
+        try:
+            os.makedirs(d, exist_ok=True)
+            p = os.path.join(d, "renewal-dom-%s-%s.txt" % (tag, obs["ts"]))
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(text)
+            obs["files"].append(p)
+        except Exception as e:
+            print("🔎 OBS[%s] 写 %s 失败: %s" % (tag, d, str(e)[:80]))
+    print("🔎 OBS[%s] ts=%s text_len=%d days=%s hits=%d" % (
+        tag, obs["ts"], obs["text_len"], obs["days"], len(obs["date_hits"])))
+    for h in obs["date_hits"][:40]:
+        print("🔎 OBS[%s] L%d match=%r ctx=%s" % (
+            tag, h["line_no"], h["match"], json.dumps(h["context"], ensure_ascii=False)))
+    return obs
+
+
+def report_renewal_obs(before, after):
+    """before/after 观测写进 step summary 与日志。仍然只观测，不改判定。"""
+    rows = ["", "## 续期页 DOM 观测（只观测、不影响 rc）", "",
+            "| 时点 | ts | 相对倒计时 | 日期串命中 | 文件 |", "|---|---|---|---|---|"]
+    for o in (before, after):
+        if not o:
+            continue
+        rows.append("| %s | %s | %s | %d | %s |" % (
+            o.get("tag"), o.get("ts"), o.get("days"),
+            len(o.get("date_hits") or []), ", ".join(o.get("files") or []) or "-"))
+    print("🔎 OBS_SUMMARY before_days=%s after_days=%s" % (
+        (before or {}).get("days"), (after or {}).get("days")))
+    for o in (before, after):
+        if not o:
+            continue
+        for h in (o.get("date_hits") or [])[:40]:
+            print("🔎 OBS_SUMMARY %s L%d match=%r ctx=%s" % (
+                o.get("tag"), h["line_no"], h["match"],
+                json.dumps(h["context"], ensure_ascii=False)))
+    sp = os.environ.get("GITHUB_STEP_SUMMARY")
+    if sp:
+        try:
+            with open(sp, "a", encoding="utf-8") as f:
+                f.write("\n".join(rows) + "\n")
+        except Exception as e:
+            print("🔎 OBS_SUMMARY 写 step summary 失败: %s" % str(e)[:80])
+
+
 def _try_renew_session(page, attempt, initial_days):
     print(f"\n   {'='*40}\n   🔄 第 {attempt} 次会话\n   {'='*40}")
 
@@ -1601,6 +1691,11 @@ def _try_renew_session(page, attempt, initial_days):
             print(f"   🎉 全部通过！token 长度={len(token)}")
 
             save_screenshot(page, "confirm_before")
+            try:
+                obs_before = dump_renewal_dom(page, "before")
+            except Exception as _e:
+                obs_before = None
+                print("🔎 OBS before 失败（不影响判定）: %s" % _e)
 
             confirm_ok = False
             for sel in ("button.btn-primary:has-text('Confirm Renewal')",
@@ -1659,6 +1754,11 @@ def _try_renew_session(page, attempt, initial_days):
                         break
                 page.wait_for_timeout(8000)
 
+            try:
+                obs_after = dump_renewal_dom(page, "after")
+                report_renewal_obs(locals().get("obs_before"), obs_after)
+            except Exception as _e:
+                print("🔎 OBS after 失败（不影响判定）: %s" % _e)
             if new_days is not None:
                 print(f"   ✅ 续期成功！{initial_days} → {new_days} 天")
                 return True
