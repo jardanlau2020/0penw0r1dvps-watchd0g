@@ -228,7 +228,12 @@ jobs:
           fi
           echo "🎯 候选数 ${#CANDIDATES[@]}（组内 ${#MEMBERS[@]}，黑名单 ${#BAD[@]}，warm=${WARM:-none}）"
 
-          PROXY_IP=""; info='{}'; hosting=''; proxy=''; N=0
+          PROXY_IP=""; PROXY_NODE=""; info='{}'; hosting=''; proxy=''; N=0
+          # N8 兜底：拿到 IP、但 ip-api 全程限流的候选。它多半只是配额用光，不是死节点。
+          # 限流按出口 IP 计配额，下一个候选是另一份配额 —— 所以不能一遇到限流就 break，
+          # 那等于把本来能续的一轮主动放弃，而且失败得很安静（unknown 而不是报错）。
+          # 这些候选只在「全组都没找到干净出口」时才启用，用来交预检判 unknown。
+          FALLBACK_IP=""; FALLBACK_NODE=""
           for cand in "${CANDIDATES[@]}"; do
             N=$((N+1)); [ "$N" -gt 8 ] && { echo "⏹ 已试 8 个，停"; break; }
 
@@ -262,20 +267,22 @@ jobs:
 
             echo "🔁 [$N] $cand  pin_http=204 ip=${P_IP:-none} hosting=${P_HOSTING:-none} proxy=${P_PROXY:-none}"
             # 拿到 IP 但 ip-api 全程限流 —— 这不是死节点，**不记黑名单**。
-            # 出口就这个，交给 precheck 判 unknown（fail-closed，照样不会点 Confirm）。
-            # 若在这里 continue，全组限流就会落到下面「全不通 exit 1」，OBS 又全丢 ——
-            # 与「脏了硬退」是同一个后果，只是换了条路绕进来。
+            # 也不能在这里 break：后面候选是另一份配额，可能就有干净的。
+            # 先暂存兜底，继续往下找；最后真没干净出口才用它，交预检判 unknown
+            # （fail-closed，照样不会点 Confirm），而不是 exit 1 把 OBS 全丢掉。
             if [ -z "$P_IP" ] && [ -n "$P_SEEN_IP" ]; then
-              echo "   🔎 $cand 有 IP（$P_SEEN_IP）但 ip-api 限流 → 不记黑名单，交预检判"
-              PROXY_IP="$P_SEEN_IP"; info='{}'; hosting=''; proxy=''
-              break
+              echo "   🔎 $cand 有 IP（$P_SEEN_IP）但 ip-api 限流 → 暂存兜底，继续找干净节点"
+              if [ -z "$FALLBACK_IP" ]; then
+                FALLBACK_IP="$P_SEEN_IP"; FALLBACK_NODE="$cand"
+              fi
+              continue
             fi
             if [ -z "$P_IP" ]; then
               echo "   ❌ $cand 零 IP（死节点）→ 记黑名单"
               echo "$cand" >> ow_bad_nodes.txt
               continue
             fi
-            PROXY_IP="$P_IP"; info="$P_INFO"; hosting="$P_HOSTING"; proxy="$P_PROXY"
+            PROXY_IP="$P_IP"; PROXY_NODE="$cand"; info="$P_INFO"; hosting="$P_HOSTING"; proxy="$P_PROXY"
             if [ "$P_HOSTING" = "false" ] && [ "$P_PROXY" = "false" ]; then
               echo "✅ 干净出口：$P_IP ($cand)"
               echo "$cand" > ow_clean_node.txt
@@ -283,6 +290,24 @@ jobs:
             fi
             echo "$cand" >> ow_bad_nodes.txt
           done
+
+          # N8 收尾：全组都没找到干净节点，但有「拿到 IP、info 拿不到」的候选 → 用它。
+          # 不 exit 1：那样 python 步整步跳过、OBS before/after 与截图全拿不到，
+          # 与「脏了硬退」同一个后果。交给 precheck 判 unknown，由 apprenew.py 拦在 Confirm 前。
+          if [ -z "$PROXY_IP" ] && [ -n "$FALLBACK_IP" ]; then
+            echo "🔎 无干净出口，用兜底 $FALLBACK_IP（$FALLBACK_NODE）→ 交预检判"
+            PROXY_IP="$FALLBACK_IP"; PROXY_NODE="$FALLBACK_NODE"
+            info='{}'; hosting='unknown'; proxy='unknown'
+          fi
+
+          # 把 mihomo 钉回**最终选中的那个节点**。
+          # 循环是逐个 pin 过去的，结束时钉的是最后一个候选；若最后选中不是它
+          # （兜底 / 更早的脏节点），日志里的 IP 和实际出口就会不一致，
+          # 下面的 precheck 打的是实际出口 —— 三处对不上，排查时会绕弯。
+          if [ -n "$PROXY_NODE" ]; then
+            _rp=$(pin "$HOMEG" "$PROXY_NODE" || echo err)
+            [ "$_rp" = "204" ] || echo "⚠️ 钉回 $PROXY_NODE 返回 $_rp（出口可能不是它，以 precheck 实测为准）"
+          fi
           if [ -f ow_bad_nodes.txt ]; then
             tail -n 20 ow_bad_nodes.txt > ow_bad_nodes.tmp 2>/dev/null || true
             if [ -s ow_bad_nodes.tmp ]; then mv -f ow_bad_nodes.tmp ow_bad_nodes.txt; else rm -f ow_bad_nodes.tmp; fi
@@ -294,8 +319,10 @@ jobs:
           if [ "$PROXY_IP" = "$DIRECT_IP" ]; then echo "❌ 出口 IP 与直连相同，代理没生效"; exit 1; fi
           # 非住宅出口**不在这里硬退**：硬退就丢掉了 OBS before/after 与截图。
           # 判据交给下面的 precheck，由 apprenew.py 在点 Confirm 之前拦下。
+          # N9：兜底路径上 hosting 是 unknown（没问到），不能打成「不是住宅」——
+          #      那会把「不知道」说成「已经判定了」。
           if [ "$hosting" != "false" ]; then
-            echo "🔎 出口不是住宅（hosting=$hosting）→ 不硬退，交预检判定"
+            echo "🔎 出口未判定为住宅（hosting=${hosting:-unknown}）→ 不硬退，交预检判定"
           fi
 
           # ── 出口预检：判据的唯一真源是 precheck_exit.sh ────────────────────
