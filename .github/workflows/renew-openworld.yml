@@ -224,6 +224,7 @@ jobs:
             echo "⚠️ 候选为空（黑名单吃光了全部 ${#MEMBERS[@]} 个成员）→ 清空黑名单重排"
             : > ow_bad_nodes.txt
             CANDIDATES=("${MEMBERS[@]}")
+            BAD=()   # 文件已清空，内存里的旧名单也要清 —— 否则日志打「黑名单 5」而文件是空的
           fi
           echo "🎯 候选数 ${#CANDIDATES[@]}（组内 ${#MEMBERS[@]}，黑名单 ${#BAD[@]}，warm=${WARM:-none}）"
 
@@ -238,11 +239,14 @@ jobs:
 
             # 握手要几十秒（见本步开头「家宽自动」的说明），6s 就探会误杀慢节点 → 10s × 3 探。
             # 拿到 IP 就 break，不再多等；拿不到才用满 3 探。
-            P_IP=""; P_INFO='{}'; P_HOSTING=''; P_PROXY=''; P_ST=''
+            P_IP=""; P_SEEN_IP=""; P_INFO='{}'; P_HOSTING=''; P_PROXY=''; P_ST=''
             for t in 1 2 3; do
               sleep 10
               P_IP="$(curl -s --max-time 8 -x http://127.0.0.1:7890 https://api.ipify.org || echo '')"
               [ -n "$P_IP" ] || continue
+              # 拿到了 IP 就记住它：后面 ip-api 限流时还要靠它当出口。
+              # 不记的话「限流」会被当成「死节点」写进黑名单。
+              P_SEEN_IP="$P_IP"
               P_INFO=$(curl -s --max-time 12 -x http://127.0.0.1:7890 \
                 'http://ip-api.com/json/?fields=status,query,country,isp,org,as,hosting,proxy,mobile' || echo '{}')
               # 限流时 ip-api 回 status=fail 且没有 proxy/hosting —— 那不是「脏」，是「没问到」。
@@ -257,7 +261,17 @@ jobs:
             done
 
             echo "🔁 [$N] $cand  pin_http=204 ip=${P_IP:-none} hosting=${P_HOSTING:-none} proxy=${P_PROXY:-none}"
+            # 拿到 IP 但 ip-api 全程限流 —— 这不是死节点，**不记黑名单**。
+            # 出口就这个，交给 precheck 判 unknown（fail-closed，照样不会点 Confirm）。
+            # 若在这里 continue，全组限流就会落到下面「全不通 exit 1」，OBS 又全丢 ——
+            # 与「脏了硬退」是同一个后果，只是换了条路绕进来。
+            if [ -z "$P_IP" ] && [ -n "$P_SEEN_IP" ]; then
+              echo "   🔎 $cand 有 IP（$P_SEEN_IP）但 ip-api 限流 → 不记黑名单，交预检判"
+              PROXY_IP="$P_SEEN_IP"; info='{}'; hosting=''; proxy=''
+              break
+            fi
             if [ -z "$P_IP" ]; then
+              echo "   ❌ $cand 零 IP（死节点）→ 记黑名单"
               echo "$cand" >> ow_bad_nodes.txt
               continue
             fi
