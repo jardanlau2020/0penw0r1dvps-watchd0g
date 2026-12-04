@@ -96,15 +96,32 @@ jobs:
           mv /tmp/mihomo ./mihomo-bin
           chmod +x ./mihomo-bin
 
-          mkdir -p ./mihomo-home
-          if [ "$HAVE_GZ" = 1 ]; then
-            echo "📦 用 HOME_SUB_GZ 还原配置（首选）"
-            echo "$HOME_SUB_GZ" | base64 -d | gunzip > ./mihomo-home/config.yaml
-          elif [ "$HAVE_URL" = 1 ] && curl -fsSL --retry 2 --max-time 30 -o ./mihomo-home/config.yaml "$HOME_SUB_URL"; then
-            echo "✅ 订阅地址可用"
-          else
-            echo "❌ 无可用配置来源"
-            exit 1
+          LIVE_OK=0
+          # 2026-12-04：live 订阅优先，HOME_SUB_GZ 只作兜底。
+          # 起因：快照 12-03 09:55 生成、12-04 11:44 已过期 25.8h，
+          # 而旧逻辑把这份一天前的旧配置当首选，等于续期跑在死节点上。
+          if [ "$HAVE_URL" = 1 ]; then
+            if curl -fsSL --retry 2 --max-time 30 -o ./mihomo-home/config.live.yaml "$HOME_SUB_URL"; then
+              N_LIVE=$(grep -c "type: openvpn" ./mihomo-home/config.live.yaml || true)
+              if [ "${N_LIVE:-0}" -gt 0 ]; then
+                mv ./mihomo-home/config.live.yaml ./mihomo-home/config.yaml
+                echo "✅ live 订阅优先：openvpn=${N_LIVE}"
+                LIVE_OK=1
+              else
+                echo "⚠️ live 订阅 200 但 openvpn=0（坏响应/空配置），落到 GZ 兜底"
+              fi
+            else
+              echo "⚠️ live 订阅拉取失败（503 / 超时 / DNS 挂），落到 GZ 兜底"
+            fi
+          fi
+          if [ "$LIVE_OK" = 0 ]; then
+            if [ "$HAVE_GZ" = 1 ]; then
+              echo "📦 用 HOME_SUB_GZ 还原配置（兜底，非当刻订阅）"
+              echo "$HOME_SUB_GZ" | base64 -d | gunzip > ./mihomo-home/config.yaml
+            else
+              echo "❌ 无可用配置来源（live 拉不到且未配 HOME_SUB_GZ）"
+              exit 1
+            fi
           fi
           # 注：v1.19.25 的 TLSCrypt 字段没有 omitempty、是必填，而这条订阅 76 个
           # openvpn 节点全都没有 tls-crypt → 启动即 fatal:
