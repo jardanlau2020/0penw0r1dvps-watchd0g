@@ -1776,7 +1776,20 @@ def _try_renew_session(page, attempt, initial_days):
             # 点下去必然被 banner 拒，白烧一次续期请求和一次 captcha。
             # 读不到（本地跑 / 手动跑 / 旧 workflow）一律按老行为继续，
             # 不能把「没有预检」的场合也判死。
-            _pc = (os.environ.get("EXIT_PRECHECK") or "").strip().lower()
+            _pc_raw = os.environ.get("EXIT_PRECHECK")
+            _pc = (_pc_raw or "").strip().lower()
+            # ★ 观测（PR #16）：把「读到什么」与「读没读到」分开打出来。
+            # 之前 _pc 为空与 _pc=="clean" 走的是同一条放行路径，日志上
+            # 分不出「预检放行」还是「压根没有预检」——事后无法证明闸门
+            # 真的收到过值。以下只是一条 print，不参与判定与返回值。
+            print(
+                "   🔎 预检未设置 EXIT_PRECHECK → 按老行为继续（无预检场合）"
+                if _pc_raw is None else
+                "   🔎 预检设置但为空（%r）→ 按老行为继续（无有效值）" % _pc_raw
+                if not _pc else
+                "   🔎 预检读到 EXIT_PRECHECK=clean → 放行"
+                if _pc == "clean" else
+                "   🔎 预检读到 EXIT_PRECHECK=%r → 不点 Confirm" % _pc_raw)
             if _pc and _pc != "clean":
                 print(f"   🔎 出口预检={_pc} → 不点 Confirm（{PRECHECK_REASON}）")
                 save_screenshot(page, "precheck_skip_confirm")
@@ -1790,6 +1803,8 @@ def _try_renew_session(page, attempt, initial_days):
                     report_renewal_obs(locals().get("obs_before"), _obs_after)
                 except Exception as _e:
                     print(f"🔎 OBS after 失败（不影响判定）: {_e}")
+                print("   🔎 预检非 clean（%r）→ 跳过 Confirm，rc=1（%s）"
+                      % (_pc_raw, PRECHECK_REASON))
                 return "precheck_dirty"
 
             confirm_ok = False
