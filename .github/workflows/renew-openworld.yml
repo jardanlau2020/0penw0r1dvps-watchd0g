@@ -96,6 +96,7 @@ jobs:
           mv /tmp/mihomo ./mihomo-bin
           chmod +x ./mihomo-bin
 
+          mkdir -p ./mihomo-home
           LIVE_OK=0
           # 2026-12-04：live 订阅优先，HOME_SUB_GZ 只作兜底。
           # 起因：快照 12-03 09:55 生成、12-04 11:44 已过期 25.8h，
